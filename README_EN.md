@@ -35,15 +35,29 @@ Chinese documentation is available in [README.md](README.md). Version history is
 | Status LED | `ERR_LED / PA15` | Status/fault indication |
 | Filament LED | `START_LED / PA8` | Filament/mode indication |
 
+## Operating Modes
+
+The firmware provides TPU1, TPU2, and non-TPU modes. Short-pressing both buttons cycles `TPU1 → TPU2 → non-TPU → TPU1`; the change takes effect after both buttons are released. The selected mode is stored in EEPROM and survives power cycles. New devices and the first upgrade from older firmware default to non-TPU mode.
+
+| Item | TPU1 | TPU2 | Non-TPU |
+| --- | --- | --- | --- |
+| Stop wait after `HALL3` forward position is released | `250ms` | `10ms` | No TPU-specific wait; continues using normal buffer-position logic |
+| Run current | Fixed `400mA RMS`, unaffected by the `I` command | Fixed `400mA RMS`, unaffected by the `I` command | Uses `I_CURRENT`, default `500mA RMS`, configurable with the `I` command |
+| High-speed boost | Always disabled | Always disabled | Available only when fast mode is enabled; after more than `100mm` of continuous movement, target speed becomes `100mm/s` and current becomes `1.2x I_CURRENT`, capped at `3000mA` |
+| When filament is absent | Runout output and indication still work; the motor continues using the three buffer-position sensors | Same as TPU1 | The motor stops after runout is confirmed |
+| After the motor stops | Driver remains enabled with about `30mA RMS` standstill current and is disabled after `30s` | Same as TPU1 | Driver is disabled immediately with no standstill current |
+| Filament LED with filament present | Blinks in anti-phase with the `PA15` status LED | Flashes twice during each `PA15` off interval | Stays solid on |
+
+TPU1 and TPU2 share all other TPU behavior. Fast mode is an independent setting and only affects non-TPU mode. Its setting can still be stored while TPU1 or TPU2 is selected, but high-speed boost has no effect.
+
 ## Behavior
 
 - In automatic control, the stop position has the highest priority. When detected, it disables STEP pulses immediately before the main loop completes current/mode/enable recovery; a single-button long-press manual command or an asserted external IO signal has priority over the stop position.
 - Normal speed is set with the `speed` command in `mm/s`. Default: `30mm/s`.
 - Acceleration is set with the `accel` command in `mm/s^2`. Default: `250mm/s^2`.
 - Direction is controlled by buffer sensors, buttons, or external forward/back signals.
-- The firmware provides TPU1, TPU2, and non-TPU filament modes. The selected mode is stored in EEPROM and survives power cycles; new devices and first upgrades from older firmware default to non-TPU mode.
-- TPU mode uses a fixed `400mA RMS` run current and disables boost. Even after runout is confirmed, the motor continues operating normally from the three buffer-position sensors. After stopping, the driver remains enabled with `IHOLD=0`, the minimum nonzero hold current (`1/32` of full scale, about `30mA RMS` with the default configuration), and is disabled after `30s` of inactivity. Firmware explicitly sets `PWMCONF.freewheel=0`, so this remains normal current regulation rather than freewheeling or passive braking.
-- Non-TPU mode with boost enabled permits boost to `100mm/s` after more than `100mm` of movement without a position change. The driver is disabled immediately whenever the motor stops, with no standstill current.
+- `speed` and `accel` have the same meaning in all modes; the mode mainly changes current, stopping behavior, runout behavior, and high-speed boost.
+- TPU standstill current is set with `IHOLD=0`, which selects `1/32` of full scale. Firmware explicitly sets `PWMCONF.freewheel=0`, so current regulation remains active rather than freewheeling or passive braking.
 - Boost raises current and selects high-speed mode. On exit it ramps back to normal speed using `accel`, then restores normal current and silent mode.
 - Boost is disabled when there is no filament.
 - The firmware uses 16 microsteps everywhere to reduce STEP interrupt load and improve stability at `100mm/s`.
@@ -101,12 +115,12 @@ Boost-mode changes use a one-shot indication with priority over the repeating st
 
 When multiple states are active, the display priority is: TMC fault → blockage → forward timeout → pause → MDM connected → normal without MDM.
 
-`START_LED / PA8` is the filament LED. It blinks with filament present in TPU mode, stays solid on with filament present in non-TPU mode, and turns off after runout is confirmed.
+`START_LED / PA8` is the filament LED. TPU1 and TPU2 use different blink patterns; non-TPU mode stays solid on with filament present. All modes turn it off after runout is confirmed.
 
-### Identifying TPU and Non-TPU Modes
+### Confirming the Selected Mode
 
-- TPU mode: the filament LED blinks while filament is present.
-- Non-TPU mode: the filament LED stays solid on while filament is present.
+- Short-pressing both buttons cycles through `TPU1 → TPU2 → non-TPU`, and the serial output reports `material mode: TPU1/TPU2/non-TPU`.
+- Use the `material_mode=` field from the `info` command for reliable identification; filament-LED patterns can be affected while the status LED is showing a fault.
 
 ## Default Parameters
 
@@ -118,7 +132,7 @@ All configurable parameters below are stored in EEPROM and survive power cycles:
 | Boost mode | Off | Enables high-speed compensation in non-TPU mode; survives power cycles | Hold both buttons for `2s` |
 | Forward timeout `timeout` | `60000` | `ms`; enters timeout error after `60s` of continuous forward motion | `timeout <value>` |
 | Normal speed `speed` | `30` | `mm/s` | `speed <value>` |
-| Acceleration/deceleration `accel` | `500` | `mm/s²` | `accel <value>` |
+| Acceleration/deceleration `accel` | `250` | `mm/s²` | `accel <value>` |
 | Non-TPU run current `I_CURRENT` | `500` | `mA RMS`; command range `100–3000mA` | `I <value>` |
 | Host extrusion conversion `steps` | `916` | `pulse/mm`; range `1–51200` | `steps <value>` |
 | MDM encoder length `encoder_length` | `1.73` | `mm/pulse` | `encoder <value>` |
