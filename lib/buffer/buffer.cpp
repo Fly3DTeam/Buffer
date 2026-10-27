@@ -2,7 +2,7 @@
   ***************************************************************************************
   * @file    buffer.cpp
   * @author  lijihu
-  * @version V2.0.9
+  * @version V2.0.10
   * @date    2025/05/10
   * @brief   实现缓冲器功能
 			  *缓冲器说明
@@ -26,7 +26,7 @@
 
 
 #include "buffer.h"
-#define VERSION "2.0.9"
+#define VERSION "2.0.10"
 
 //GPIO输入
 #define SIGNAL_COUNT_READ_DIR_IO()	(SIGNAL_COUNT_DIR_GPIO_Port -> IDR & SIGNAL_COUNT_DIR_Pin)
@@ -51,6 +51,7 @@ uint32_t timeout=60000;//超时时间，单位：ms;
 static const uint32_t FILAMENT_RUNOUT_DELAY_MS = 10000;
 static const float DEFAULT_SPEED_MM_S = 30.0f;
 static const float DEFAULT_ACCELERATION_MM_S2 = 250.0f;
+static const float TPU_SPEED_SCALE = 0.5f;
 static const uint16_t BUFFER_MAGIC_NUMBER = 0x55AD;
 static const uint16_t BUFFER_LEGACY_ACCEL_MAGIC_NUMBER = 0x55AC;
 static const uint16_t BUFFER_LEGACY_RPM_MAGIC_NUMBER = 0x55AA;
@@ -233,6 +234,7 @@ float BmgRpmToMmS(int32_t rpm);
 float StepperMotorStepsPerMm(void);
 uint16_t StepperExpectedMicrosteps(void);
 void Stepper_SetMicrosteps(uint16_t microsteps,bool force=false);
+float StepperModeSpeedMmS(void);
 float StepperEffectiveSpeedMmS(void);
 uint32_t StepperBoostPulseThreshold(void);
 uint32_t StepperRunCurrentMa(void);
@@ -615,32 +617,40 @@ void Status_LED_Update(uint32_t nowTime){
 }
 
 void Filament_LED_Update(void){
-	if(!filament_led_active){
-		digitalWrite(START_LED,LOW);
-		return;
-	}
 	if(!IsTPUMode()){
-		digitalWrite(START_LED,HIGH);
+		digitalWrite(START_LED,filament_led_active?HIGH:LOW);
 		return;
 	}
+
+	bool err_high=digitalRead(ERR_LED)==HIGH;
 	if(IsTPU1Mode()){
-		digitalWrite(START_LED,digitalRead(ERR_LED)==HIGH?LOW:HIGH);
+		// TPU1闪一次：有料时与状态灯错峰，无料时与状态灯同时亮起。
+		bool start_led_high=filament_led_active?!err_high:err_high;
+		digitalWrite(START_LED,start_led_high?HIGH:LOW);
 		return;
 	}
 
 	static uint32_t tpu2_blink_start_ms=0;
 	static uint8_t tpu2_blink_toggle_count=0;
-	static bool tpu2_prev_err_high=true;
-	bool err_high=digitalRead(ERR_LED);
+	static bool tpu2_prev_active_phase_high=true;
+	static uint8_t last_led_mode=0xff;
+	if(last_led_mode!=material_mode){
+		last_led_mode=material_mode;
+		tpu2_blink_start_ms=millis();
+		tpu2_blink_toggle_count=0;
+		tpu2_prev_active_phase_high=true;
+	}
 
-	if(err_high){
+	// TPU2每个周期闪两次：有料时在状态灯熄灭阶段，无料时在状态灯点亮阶段。
+	bool active_phase_high=filament_led_active?!err_high:err_high;
+	if(!active_phase_high){
 		digitalWrite(START_LED,LOW);
-		tpu2_prev_err_high=true;
+		tpu2_prev_active_phase_high=true;
 		tpu2_blink_toggle_count=0;
 	}
 	else{
-		if(tpu2_prev_err_high){
-			tpu2_prev_err_high=false;
+		if(tpu2_prev_active_phase_high){
+			tpu2_prev_active_phase_high=false;
 			digitalWrite(START_LED,HIGH);
 			tpu2_blink_start_ms=millis();
 			tpu2_blink_toggle_count=0;
@@ -699,14 +709,22 @@ void buffer_sensor_init(){
 
 }
 
-float StepperEffectiveSpeedMmS(void){
+float StepperModeSpeedMmS(void){
 	if(SPEED<=0){
 		return 0.0f;
 	}
-	if(step_boost_active&&SPEED<MOVE_BOOST_SPEED_MM_S){
+	return IsTPUMode()?SPEED*TPU_SPEED_SCALE:SPEED;
+}
+
+float StepperEffectiveSpeedMmS(void){
+	float mode_speed=StepperModeSpeedMmS();
+	if(mode_speed<=0){
+		return 0.0f;
+	}
+	if(!IsTPUMode()&&step_boost_active&&mode_speed<MOVE_BOOST_SPEED_MM_S){
 		return MOVE_BOOST_SPEED_MM_S;
 	}
-	return SPEED;
+	return mode_speed;
 }
 
 uint32_t StepperBoostPulseThreshold(void){
@@ -844,6 +862,7 @@ void Stepper_Stop(void){
 }
 
 void ApplyMaterialMode(uint32_t nowTime){
+	bool was_running=step_running_state!=Stop;
 	if(IsTPUMode()){
 		// TPU模式禁止高速补偿；若已在高速，按加速度平滑退出。
 		Stepper_DisableBoost(step_running_state);
@@ -864,6 +883,10 @@ void ApplyMaterialMode(uint32_t nowTime){
 	if(!step_boost_decelerating){
 		// 立即应用新模式的运行电流；高速减速期间则在减速完成后恢复。
 		TMC_SetRunAndHoldCurrent(StepperRunCurrentMa());
+	}
+	if(was_running){
+		// 模式决定实际速度，切换期间按acceleration平滑过渡。
+		Stepper_UpdateSpeed(step_running_state);
 	}
 }
 
@@ -958,7 +981,7 @@ void Stepper_DisableBoost(Motor_State state){
 		// Stepper_ApplyAcceleration() 按 acceleration 平滑减速，并在
 		// 降到普通速度后再恢复普通电流和静音模式。
 		step_boost_decelerating=true;
-		step_target_speed_mm_s=SPEED;
+		step_target_speed_mm_s=StepperEffectiveSpeedMmS();
 		step_last_update_ms=millis();
 		return;
 	}
@@ -1950,6 +1973,7 @@ void USB_Serial_Analys(void){
 				Serial.println("timeout="+String(timeout));
 				Serial.println("signal_steps="+String(steps));
 				Serial.println("speed(mm/s)="+String(SPEED));
+				Serial.println("effective_speed(mm/s)="+String(StepperEffectiveSpeedMmS()));
 				Serial.println("acceleration(mm/s^2)="+String(acceleration));
 				Serial.println("bmg_motor_steps_per_mm="+String(BMG_MOTOR_STEPS_PER_MM));
 				Serial.println("allow_error_scale="+String(allow_error_scale));
@@ -1997,6 +2021,7 @@ void USB_Serial_Analys(void){
 				if(index==-1){
 					serial_buf="";
 					Serial.println("speed(mm/s): "+String(SPEED));
+					Serial.println("effective_speed(mm/s): "+String(StepperEffectiveSpeedMmS()));
 					return ;
 				}
 				serial_buf=serial_buf.substring(index+1);
@@ -2015,6 +2040,8 @@ void USB_Serial_Analys(void){
 				serial_buf="";
 				Serial.print("set speed succeed! speed(mm/s)=");
 				Serial.println(SPEED);
+				Serial.print("effective_speed(mm/s)=");
+				Serial.println(StepperEffectiveSpeedMmS());
 			}
 			else if(strstr(serial_buf.c_str(),"accel")){
 				int index=serial_buf.indexOf(" ");

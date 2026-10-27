@@ -42,21 +42,23 @@ The firmware provides TPU1, TPU2, and non-TPU modes. Short-pressing both buttons
 | Item | TPU1 | TPU2 | Non-TPU |
 | --- | --- | --- | --- |
 | Stop wait after `HALL3` forward position is released | `250ms` | `10ms` | No TPU-specific wait; continues using normal buffer-position logic |
+| Run speed | Half the `speed` setting | Half the `speed` setting | The `speed` setting |
 | Run current | Fixed `400mA RMS`, unaffected by the `I` command | Fixed `400mA RMS`, unaffected by the `I` command | Uses `I_CURRENT`, default `500mA RMS`, configurable with the `I` command |
 | High-speed boost | Always disabled | Always disabled | Available only when fast mode is enabled; after more than `100mm` of continuous movement, target speed becomes `100mm/s` and current becomes `1.2x I_CURRENT`, capped at `3000mA` |
 | When filament is absent | Runout output and indication still work; the motor continues using the three buffer-position sensors | Same as TPU1 | The motor stops after runout is confirmed |
 | After the motor stops | Driver remains enabled with about `30mA RMS` standstill current and is disabled after `30s` | Same as TPU1 | Driver is disabled immediately with no standstill current |
-| Filament LED with filament present | Blinks in anti-phase with the `PA15` status LED | Flashes twice during each `PA15` off interval | Stays solid on |
+| Filament LED with filament present | Blinks out of phase with the `PA15` status LED; one flash per cycle | Flashes twice during each `PA15` off interval | Stays solid on |
+| Filament LED without filament | On and off together with the `PA15` status LED; one flash per cycle | Flashes twice during each `PA15` on interval | Off |
 
-TPU1 and TPU2 share all other TPU behavior. Fast mode is an independent setting and only affects non-TPU mode. Its setting can still be stored while TPU1 or TPU2 is selected, but high-speed boost has no effect.
+TPU1 and TPU2 share all other TPU behavior. In TPU mode the filament LED keeps blinking whether filament is present or absent; out-of-phase illumination indicates filament is present, while lighting together with the status LED indicates it is absent. TPU1 keeps its one-flash-per-cycle pattern and TPU2 keeps its two-flashes-per-cycle pattern. Fast mode is an independent setting and only affects non-TPU mode. Its setting can still be stored while TPU1 or TPU2 is selected, but high-speed boost has no effect.
 
 ## Behavior
 
 - In automatic control, the stop position has the highest priority. When detected, it disables STEP pulses immediately before the main loop completes current/mode/enable recovery; a single-button long-press manual command or an asserted external IO signal has priority over the stop position.
-- Normal speed is set with the `speed` command in `mm/s`. Default: `30mm/s`.
+- The non-TPU speed is set with the `speed` command in `mm/s`. Default: `30mm/s`. TPU1 and TPU2 run at half this value, `15mm/s` by default.
 - Acceleration is set with the `accel` command in `mm/s^2`. Default: `250mm/s^2`.
 - Direction is controlled by buffer sensors, buttons, or external forward/back signals.
-- `speed` and `accel` have the same meaning in all modes; the mode mainly changes current, stopping behavior, runout behavior, and high-speed boost.
+- `speed` is a shared base speed and `accel` has the same meaning in all modes. Mode selection also changes the actual run speed, current, stopping behavior, runout behavior, and high-speed boost. When switching modes during motion, the actual speed transitions using `accel`.
 - TPU standstill current is set with `IHOLD=0`, which selects `1/32` of full scale. Firmware explicitly sets `PWMCONF.freewheel=0`, so current regulation remains active rather than freewheeling or passive braking.
 - Boost raises current and selects high-speed mode. On exit it ramps back to normal speed using `accel`, then restores normal current and silent mode.
 - Boost is disabled when there is no filament.
@@ -115,7 +117,7 @@ Boost-mode changes use a one-shot indication with priority over the repeating st
 
 When multiple states are active, the display priority is: TMC fault → blockage → forward timeout → pause → MDM connected → normal without MDM.
 
-`START_LED / PA8` is the filament LED. TPU1 and TPU2 use different blink patterns; non-TPU mode stays solid on with filament present. All modes turn it off after runout is confirmed.
+`START_LED / PA8` is the filament LED. TPU1 and TPU2 keep blinking regardless of filament presence. TPU1 flashes once per cycle: it blinks out of phase with `PA15` when filament is present and lights together with the status LED when filament is absent. TPU2 flashes twice per cycle during the status-LED off interval when filament is present, and during the on interval when filament is absent. Non-TPU mode stays solid on with filament present and turns off after runout is confirmed.
 
 ### Confirming the Selected Mode
 
@@ -131,7 +133,7 @@ All configurable parameters below are stored in EEPROM and survive power cycles:
 | Filament mode | Non-TPU | TPU1, TPU2, or non-TPU mode | Short-press both buttons |
 | Boost mode | Off | Enables high-speed compensation in non-TPU mode; survives power cycles | Hold both buttons for `2s` |
 | Forward timeout `timeout` | `60000` | `ms`; enters timeout error after `60s` of continuous forward motion | `timeout <value>` |
-| Normal speed `speed` | `30` | `mm/s` | `speed <value>` |
+| Base speed `speed` | `30` | `mm/s`; used directly in non-TPU mode and halved in TPU modes | `speed <value>` |
 | Acceleration/deceleration `accel` | `250` | `mm/s²` | `accel <value>` |
 | Non-TPU run current `I_CURRENT` | `500` | `mA RMS`; command range `100–3000mA` | `I <value>` |
 | Host extrusion conversion `steps` | `916` | `pulse/mm`; range `1–51200` | `steps <value>` |
@@ -165,7 +167,7 @@ Commands end with a newline.
 | `info` | Show main parameters |
 | `version` | Show firmware version |
 | `speed` | Show speed |
-| `speed <value>` | Set speed in `mm/s` |
+| `speed <value>` | Set the base speed in `mm/s`; TPU modes run at half this value |
 | `accel` | Show acceleration |
 | `accel <value>` | Set acceleration in `mm/s^2` |
 | `I` | Show TMC current |
